@@ -235,15 +235,12 @@ final class login_lib_test extends \advanced_testcase {
      */
     public static function forgot_password_data_provider(): array {
         return [
-            'Both username and password supplied' => [
+            'Both username and email supplied' => [
                 [
                     'username' => 's1',
                     'email' => 's1@example.com'
                 ],
-                [
-                    'username' => get_string('usernameoremail'),
-                    'email' => get_string('usernameoremail'),
-                ]
+                []
             ],
             'Valid username' => [
                 ['username' => 's1']

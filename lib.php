@@ -33,6 +33,113 @@ define('PWRESET_STATUS_OTHEREMAILSENT', 3);
 define('PWRESET_STATUS_ALREADYSENT', 4);
 
 /**
+ * Append a diagnostic line to the password reset log file.
+ *
+ * Every password reset request that never sent a reset email is recorded here,
+ * together with the submitted identifiers, the matched user (when found) and the
+ * reason why the reset email was not sent.
+ *
+ * The log file defaults to {dataroot}/password_reset.log and can be relocated by
+ * setting $CFG->passwordresetlogfile.
+ *
+ * @param string        $username submitted username
+ * @param string        $email    submitted email
+ * @param stdClass|null $user     matched user record or null when no user was found
+ * @param string        $cause    short code describing why no reset email was sent
+ * @param array         $extra    additional key => value pairs to record
+ */
+function core_login_log_password_reset($username, $email, $user, $cause, $extra = array()) {
+    global $CFG;
+
+    $logfile = !empty($CFG->passwordresetlogfile) ? $CFG->passwordresetlogfile : $CFG->dataroot . '/password_reset.log';
+
+    // Map each short cause code to a human readable scenario description so that a single
+    // log line can be read directly. Unknown codes fall back to the raw cause string.
+    $causedata = array(
+        'emptyinput' => array(
+            'description' => '用户名和邮箱均未填写，流程直接抛错',
+            'scenario' => 'via-web-form; reason=none',
+        ),
+        'auth_noreset' => array(
+            'description' => '用户存在且已确认，但认证插件不支持本地密码重置（或认证被禁用/用户无权改密），未发送 reset 邮件',
+            'scenario' => 'auth-plugin-cannot-reset',
+        ),
+        'infoemailssent' => array(
+            'description' => '认证插件不支持密码重置，改发了密码变更说明邮件（password change info email），未发送 reset 邮件',
+            'scenario' => 'auth-plugin-cannot-reset; info-email-sent',
+        ),
+        'infoemailfailed' => array(
+            'description' => '认证插件不支持密码重置，且密码变更说明邮件发送失败，流程抛错',
+            'scenario' => 'auth-plugin-cannot-reset; info-email-failed',
+        ),
+        'alreadysent' => array(
+            'description' => '已有有效的重置记录且已重发过（30分钟内第2次重发），本次不再发送',
+            'scenario' => 'existing-valid-reset; already-re-requested',
+        ),
+        'sendfailed' => array(
+            'description' => 'reset 邮件调用 email_to_user() 返回 false，实际未能发送，流程抛错',
+            'scenario' => 'email_dispatcher_return_false',
+        ),
+        'protectusernames' => array(
+            'description' => '已开启 protectusernames 隐私保护模式，页面统一提示不区分结果，此处记录底层真实结果',
+            'scenario' => 'protectusernames-enabled',
+        ),
+        'usernotfound' => array(
+            'description' => '按邮箱或用户名均未找到匹配用户，未发送 reset 邮件',
+            'scenario' => 'user-not-found',
+        ),
+        'usernooemail' => array(
+            'description' => '用户存在但没有设置邮箱地址，无法发送 reset 邮件',
+            'scenario' => 'user-has-no-email',
+        ),
+        'notconfirmed' => array(
+            'description' => '用户存在但账号未确认（confirmed=0），未发送 reset 邮件',
+            'scenario' => 'user-not-confirmed',
+        ),
+        'tokensent' => array(
+            'description' => 'reset 邮件实际发送成功（email_to_user 返回 true）',
+            'scenario' => 'reset-email-sent',
+        ),
+    );
+
+    $record = array(
+        'time' => date('Y-m-d H:i:s'),
+        'remoteaddr' => getremoteaddr(),
+        'submitted_username' => $username === null ? '' : $username,
+        'submitted_email' => $email === null ? '' : $email,
+        'cause' => $cause,
+        'description' => isset($causedata[$cause]['description']) ? $causedata[$cause]['description'] : $cause,
+        'scenario' => isset($causedata[$cause]['scenario']) ? $causedata[$cause]['scenario'] : $cause,
+    );
+
+    if (!empty($user)) {
+        $record['userid'] = $user->id;
+        $record['username'] = $user->username;
+        $record['email'] = $user->email;
+        $record['auth'] = $user->auth;
+        $record['confirmed'] = $user->confirmed;
+        $record['emailconfirmed'] = isset($user->emailconfirmed) ? $user->emailconfirmed : null;
+        $record['suspended'] = $user->suspended;
+        $record['deleted'] = $user->deleted;
+    }
+
+    $record = array_merge($record, $extra);
+
+    $logdir = dirname($logfile);
+    if (!is_dir($logdir)) {
+        try {
+            make_writable_directory($logdir);
+        } catch (\Throwable $e) {
+            // Ignore, we will still attempt to append to the file below.
+        }
+    }
+
+    $json = json_encode($record, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $line = $json . PHP_EOL;
+    @file_put_contents($logfile, $line, FILE_APPEND | LOCK_EX);
+}
+
+/**
  *  Processes a user's request to set a new password in the event they forgot the old one.
  *  If no user identifier has been supplied, it displays a form where they can submit their identifier.
  *  Where they have supplied identifier, the function will check their status, and send email as appropriate.
@@ -46,12 +153,8 @@ function core_login_process_password_reset_request() {
 
     } else if ($data = $mform->get_data()) {
 
-        $username = $email = '';
-        if (!empty($data->username)) {
-            $username = $data->username;
-        } else {
-            $email = $data->email;
-        }
+        $username = !empty($data->username) ? $data->username : '';
+        $email = !empty($data->email) ? $data->email : '';
         list($status, $notice, $url) = core_login_process_password_reset($username, $email);
 
         // Plugins can perform post forgot password actions once data has been validated.
@@ -85,42 +188,62 @@ function core_login_process_password_reset($username, $email) {
     global $CFG, $DB;
 
     if (empty($username) && empty($email)) {
+        core_login_log_password_reset('', '', null, 'emptyinput');
         throw new \moodle_exception('cannotmailconfirm');
     }
 
     // Next find the user account in the database which the requesting user claims to own.
-    if (!empty($username)) {
-        // Username has been specified - load the user record based on that.
-        $username = core_text::strtolower($username); // Mimic the login page process.
-        $userparams = array('username' => $username, 'mnethostid' => $CFG->mnet_localhost_id, 'deleted' => 0, 'suspended' => 0);
-        $user = $DB->get_record('user', $userparams);
-    } else {
-        // Try to load the user record based on email address.
-        // This is tricky because:
-        // 1/ the email is not guaranteed to be unique - TODO: send email with all usernames to select the account for pw reset
-        // 2/ mailbox may be case sensitive, the email domain is case insensitive - let's pretend it is all case-insensitive.
-        //
-        // The case-insensitive + accent-sensitive search may be expensive as some DBs such as MySQL cannot use the
-        // index in that case. For that reason, we first perform accent-insensitive search in a subselect for potential
-        // candidates (which can use the index) and only then perform the additional accent-sensitive search on this
-        // limited set of records in the outer select.
-        $sql = "SELECT *
-                  FROM {user}
-                 WHERE " . $DB->sql_equal('email', ':email1', false, true) . "
-                   AND id IN (SELECT id
-                                FROM {user}
-                               WHERE mnethostid = :mnethostid
-                                 AND deleted = 0
-                                 AND suspended = 0
-                                 AND " . $DB->sql_equal('email', ':email2', false, false) . ")";
+    // The email field value takes priority, falling back to the username field when there is no match.
+    // A username may itself be an email address (e.g. SSO accounts created with the email as the
+    // username). When the username lookup fails and the username value looks like an email address,
+    // it is also tried as an email lookup.
 
+    // Try to load the user record based on email address. This is tricky because:
+    // 1/ the email is not guaranteed to be unique - TODO: send email with all usernames to select the account for pw reset
+    // 2/ mailbox may be case sensitive, the email domain is case insensitive - let's pretend it is all case-insensitive.
+    //
+    // The case-insensitive + accent-sensitive search may be expensive as some DBs such as MySQL cannot use the
+    // index in that case. For that reason, we first perform accent-insensitive search in a subselect for potential
+    // candidates (which can use the index) and only then perform the additional accent-sensitive search on this
+    // limited set of records in the outer select.
+    $sql = "SELECT *
+              FROM {user}
+             WHERE " . $DB->sql_equal('email', ':email1', false, true) . "
+               AND id IN (SELECT id
+                            FROM {user}
+                           WHERE mnethostid = :mnethostid
+                             AND deleted = 0
+                             AND suspended = 0
+                             AND " . $DB->sql_equal('email', ':email2', false, false) . ")";
+
+    // 1/ The email field value takes priority.
+    $user = null;
+    if (!empty($email)) {
         $params = array(
             'email1' => $email,
             'email2' => $email,
             'mnethostid' => $CFG->mnet_localhost_id,
         );
-
         $user = $DB->get_record_sql($sql, $params, IGNORE_MULTIPLE);
+    }
+
+    // 2/ Fall back to the username field.
+    if (empty($user) && !empty($username)) {
+        // 2a/ Try the value as an actual username first (the username may be an email-formatted string).
+        $username = core_text::strtolower($username); // Mimic the login page process.
+        $userparams = array('username' => $username, 'mnethostid' => $CFG->mnet_localhost_id, 'deleted' => 0, 'suspended' => 0);
+        $user = $DB->get_record('user', $userparams);
+
+        // 2b/ If the username could not be found and it looks like an email address, try it as an
+        //     email lookup as well. This covers users who entered their email in the username box.
+        if (empty($user) && validate_email($username)) {
+            $params = array(
+                'email1' => $username,
+                'email2' => $username,
+                'mnethostid' => $CFG->mnet_localhost_id,
+            );
+            $user = $DB->get_record_sql($sql, $params, IGNORE_MULTIPLE);
+        }
     }
 
     // Target user details have now been identified, or we know that there is no such account.
@@ -132,9 +255,19 @@ function core_login_process_password_reset($username, $email) {
         $userauth = get_auth_plugin($user->auth);
         if (!$userauth->can_reset_password() or !is_enabled_auth($user->auth)
           or !has_capability('moodle/user:changeownpassword', $systemcontext, $user->id)) {
+            // The user's auth plugin cannot reset the password locally, so no reset email will be
+            // sent. Only a password change info email may be produced. Log the exact blocking reason.
+            core_login_log_password_reset($username, $email, $user, 'auth_noreset', array(
+                'canresetpassword' => $userauth->can_reset_password() ? 1 : 0,
+                'authenabled' => is_enabled_auth($user->auth) ? 1 : 0,
+                'canchangeownpassword' => has_capability('moodle/user:changeownpassword', $systemcontext, $user->id) ? 1 : 0,
+            ));
             if (send_password_change_info($user)) {
                 $pwresetstatus = PWRESET_STATUS_OTHEREMAILSENT;
+                // A password change info email was sent, but no reset email happened.
+                core_login_log_password_reset($username, $email, $user, 'infoemailssent', array('pwresetstatus' => $pwresetstatus));
             } else {
+                core_login_log_password_reset($username, $email, $user, 'infoemailfailed');
                 throw new \moodle_exception('cannotmailconfirm');
             }
         } else {
@@ -163,13 +296,30 @@ function core_login_process_password_reset($username, $email) {
                 // Preexisting, valid request. User has already re-requested email.
                 $pwresetstatus = PWRESET_STATUS_ALREADYSENT;
                 $sendemail = false;
+                // No email will be sent: an earlier reset email for this user is still valid and a
+                // re-request already happened within the current window.
+                core_login_log_password_reset($username, $email, $user, 'alreadysent', array(
+                    'pwresetstatus' => $pwresetstatus,
+                    'timerequested' => $resetinprogress->timerequested,
+                    'timererequested' => $resetinprogress->timererequested,
+                    'pwresettime' => $CFG->pwresettime,
+                ));
             }
 
             if ($sendemail) {
                 $sendresult = send_password_change_confirmation_email($user, $resetrecord);
                 if ($sendresult) {
                     $pwresetstatus = PWRESET_STATUS_TOKENSENT;
+                    // The reset email was actually dispatched by email_to_user().
+                    core_login_log_password_reset($username, $email, $user, 'tokensent', array(
+                        'pwresetstatus' => $pwresetstatus,
+                        'resetrecordid' => isset($resetrecord->id) ? $resetrecord->id : null,
+                    ));
                 } else {
+                    // The reset email could not be dispatched (email_to_user returned false).
+                    core_login_log_password_reset($username, $email, $user, 'sendfailed', array(
+                        'resetrecordid' => isset($resetrecord->id) ? $resetrecord->id : null,
+                    ));
                     throw new \moodle_exception('cannotmailconfirm');
                 }
             }
@@ -182,16 +332,26 @@ function core_login_process_password_reset($username, $email) {
         // Print general (non-commital) message.
         $status = 'emailpasswordconfirmmaybesent';
         $notice = get_string($status);
+        // On purpose we cannot tell the user what happened, but a reset email may or may not have been
+        // sent behind the scenes. Log the underlying outcome so it can be traced on the server.
+        core_login_log_password_reset($username, $email, $user, 'protectusernames', array(
+            'pwresetstatus' => $pwresetstatus,
+            'userexists' => empty($user) ? 0 : 1,
+        ));
     } else if (empty($user)) {
         // Protect usernames is off, and we couldn't find the user with details specified.
         // Print failure advice.
         $status = 'emailpasswordconfirmnotsent';
         $notice = get_string($status);
         $url = $CFG->wwwroot.'/forgot_password.php';
+        // No matching user record - no reset email can be sent.
+        core_login_log_password_reset($username, $email, null, 'usernotfound');
     } else if (empty($user->email)) {
         // User doesn't have an email set - can't send a password change confimation email.
         $status = 'emailpasswordconfirmnoemail';
         $notice = get_string($status);
+        // No email address on the account - no reset email can be sent.
+        core_login_log_password_reset($username, $email, $user, 'usernooemail');
     } else if ($pwresetstatus == PWRESET_STATUS_ALREADYSENT) {
         // User found, protectusernames is off, but user has already (re) requested a reset.
         // Don't send a 3rd reset email.
@@ -205,6 +365,8 @@ function core_login_process_password_reset($username, $email) {
         $protectedemail = preg_replace('/([^@]*)@(.*)/', '******@$2', $user->email);
         $status = 'emailpasswordconfirmsent';
         $notice = get_string($status, '', $protectedemail);
+        // Account is not confirmed - the reset email will NOT actually be sent.
+        core_login_log_password_reset($username, $email, $user, 'notconfirmed');
     } else {
         // Confirm email sent. (Obfuscate email address to protect privacy).
         $protectedemail = preg_replace('/([^@]*)@(.*)/', '******@$2', $user->email);
@@ -382,7 +544,13 @@ function core_login_validate_forgot_password_data($data) {
 
     $errors = array();
 
-    if ((!empty($data['username']) and !empty($data['email'])) or (empty($data['username']) and empty($data['email']))) {
+    if (!empty($data['username']) && !empty($data['email'])) {
+        // Both fields were provided: allow them, the lookup falls back to the username
+        // when the email does not match an account (see core_login_process_password_reset()).
+        if (!validate_email($data['email'])) {
+            $errors['email'] = get_string('invalidemail');
+        }
+    } else if (empty($data['username']) and empty($data['email'])) {
         $errors['username'] = get_string('usernameoremail');
         $errors['email']    = get_string('usernameoremail');
 
@@ -413,15 +581,36 @@ function core_login_validate_forgot_password_data($data) {
         }
 
     } else {
-        if ($user = get_complete_user_data('username', $data['username'])) {
+        // When only the username is provided, try it as a username first.
+        $user = get_complete_user_data('username', $data['username']);
+        if ($user) {
             if (empty($user->confirmed)) {
                 send_confirmation_email($user);
                 if (empty($CFG->protectusernames)) {
                     $errors['username'] = get_string('confirmednot');
                 }
             }
+        } else if (validate_email($data['username'])) {
+            // The username lookup found no match and the value looks like an email address.
+            // Fall back to an email lookup, matching the order used in core_login_process_password_reset().
+            try {
+                $user = get_complete_user_data('email', $data['username'], null, true);
+                if (empty($user->confirmed)) {
+                    send_confirmation_email($user);
+                    if (empty($CFG->protectusernames)) {
+                        $errors['username'] = get_string('confirmednot');
+                    }
+                }
+            } catch (dml_missing_record_exception $missingexception) {
+                // Not found as an email either, the generic check below reports it.
+            } catch (dml_multiple_records_exception $multipleexception) {
+                // Multiple accounts share this email, ask the user to enter a username instead.
+                if (empty($CFG->protectusernames)) {
+                    $errors['username'] = get_string('forgottenduplicate');
+                }
+            }
         }
-        if (!$user and empty($CFG->protectusernames)) {
+        if (!$user and empty($CFG->protectusernames) and !isset($errors['username'])) {
             $errors['username'] = get_string('usernamenotfound');
         }
     }
@@ -617,4 +806,3 @@ function core_login_post_signup_requests($data) {
         }
     }
 }
-
